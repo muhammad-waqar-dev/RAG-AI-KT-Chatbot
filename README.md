@@ -1,4 +1,4 @@
-# 🤖 AI KT Assistant - v0.2.0 (Production Scaling)
+# 🤖 RAG AI KT Assistant - v0.2.0 (Production Scaling)
 
 An advanced AI-powered **Knowledge Transfer (KT) Assistant** designed to bridge the gap between complex project documentation and developer understanding. 
 
