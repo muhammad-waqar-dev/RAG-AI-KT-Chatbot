@@ -68,10 +68,25 @@ public class ChatService {
     @Value("${chatbot.minio.bucket-name}")
     private String bucketName;
 
+    @Value("${text_area_ingesion_wordCount:50000}")
+    private long textAreaWordLimit;
+
+    @Value("${chatbot.default-master-name:Fusion}")
+    private String defaultMasterName;
+
+    @Value("${chatbot.default-system-user:System}")
+    private String defaultSystemUser;
+
+    @Value("${chatbot.ingestion.temp-file-prefix:kt-doc-}")
+    private String tempFilePrefix;
+
+    @Value("${chatbot.ingestion.raw-text-filename:raw_text.txt}")
+    private String rawTextFilename;
+
     @PostConstruct
     public void init() {
         if (masterRepository.findAllByIsDeletedFalse().isEmpty()) {
-            addMaster("Todo App", "System");
+            addMaster(defaultMasterName, defaultSystemUser, null);
         }
     }
 
@@ -90,11 +105,12 @@ public class ChatService {
         return masterRepository.findAllByIsDeletedFalse();
     }
 
-    public void addMaster(String name, String userName) {
+    public void addMaster(String name, String userName, String iconUrl) {
         if (masterRepository.findByMasterName(name).isEmpty()) {
             Master master = Master.builder()
                     .masterName(name)
                     .userName(userName)
+                    .iconUrl(iconUrl)
                     .isActive(true)
                     .isDeleted(false)
                     .build();
@@ -110,7 +126,7 @@ public class ChatService {
         });
     }
 
-    public void updateMaster(String oldName, String newName, Boolean isActive, String userName) {
+    public void updateMaster(String oldName, String newName, Boolean isActive, String userName, String iconUrl) {
         masterRepository.findByMasterName(oldName).ifPresent(master -> {
             if (newName != null && !newName.isBlank()) {
                 master.setMasterName(newName);
@@ -121,9 +137,169 @@ public class ChatService {
             if (userName != null && !userName.isBlank()) {
                 master.setUserName(userName);
             }
+            if (iconUrl != null) {
+                master.setIconUrl(iconUrl);
+            }
             masterRepository.save(master);
             System.out.println("Master [" + oldName + "] updated in DB.");
         });
+    }
+
+    public List<DocumentInfo> getDocumentsByMasterId(Long masterId) {
+        return documentInfoRepository.findAllByMasterId(masterId);
+    }
+
+    public void deleteDocument(Long masterId, Long docId) {
+        DocumentInfo docInfo = documentInfoRepository.findById(docId)
+                .orElseThrow(() -> new IllegalArgumentException("Document not found: " + docId));
+
+        if (!docInfo.getMaster().getId().equals(masterId)) {
+            throw new IllegalArgumentException("Document does not belong to the specified master");
+        }
+
+        // 1. Delete from MinIO
+        String s3Key = docInfo.getS3Key();
+        if (s3Key == null || s3Key.isBlank()) {
+            s3Key = docInfo.getUploadedUrl();
+            if (s3Key != null && s3Key.startsWith("/" + bucketName + "/")) {
+                s3Key = s3Key.substring(bucketName.length() + 2);
+            }
+        }
+
+        if (s3Key != null && !s3Key.isBlank()) {
+            try {
+                System.out.println("Deleting from MinIO: " + s3Key);
+                s3Client.deleteObject(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.builder()
+                        .bucket(bucketName)
+                        .key(s3Key)
+                        .build());
+            } catch (Exception e) {
+                System.err.println("Warning: Failed to delete file from MinIO: " + e.getMessage());
+            }
+        }
+
+        // 2. Delete from DB
+        documentInfoRepository.deleteById(docId);
+    }
+
+    public org.springframework.http.ResponseEntity<org.springframework.core.io.Resource> downloadDocument(Long masterId, Long docId) {
+        DocumentInfo docInfo = documentInfoRepository.findById(docId)
+                .orElseThrow(() -> new IllegalArgumentException("Document not found: " + docId));
+
+        if (!docInfo.getMaster().getId().equals(masterId)) {
+            throw new IllegalArgumentException("Document does not belong to the specified master");
+        }
+
+        String s3Key = docInfo.getS3Key();
+        // Fallback for older records if s3Key is null
+        if (s3Key == null || s3Key.isBlank()) {
+            s3Key = docInfo.getUploadedUrl();
+            if (s3Key != null && s3Key.startsWith("/" + bucketName + "/")) {
+                s3Key = s3Key.substring(bucketName.length() + 2);
+            }
+        }
+
+        System.out.println("Attempting to download from MinIO. Bucket: [" + bucketName + "], Key: [" + s3Key + "]");
+
+        try {
+            software.amazon.awssdk.services.s3.model.GetObjectRequest getObjectRequest = software.amazon.awssdk.services.s3.model.GetObjectRequest.builder()
+                    .bucket(bucketName)
+                    .key(s3Key)
+                    .build();
+
+            byte[] content = s3Client.getObjectAsBytes(getObjectRequest).asByteArray();
+            org.springframework.core.io.ByteArrayResource resource = new org.springframework.core.io.ByteArrayResource(content);
+
+            return org.springframework.http.ResponseEntity.ok()
+                    .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + docInfo.getFileName() + "\"")
+                    .contentType(org.springframework.http.MediaType.APPLICATION_OCTET_STREAM)
+                    .contentLength(content.length)
+                    .body(resource);
+        } catch (Exception e) {
+            e.printStackTrace();
+            throw new RuntimeException("Failed to download file from storage: " + e.getMessage());
+        }
+    }
+
+    @Value("${chatbot.qdrant.url}")
+    private String qdrantUrl;
+
+    @Value("${chatbot.qdrant.collection-name}")
+    private String qdrantCollectionName;
+
+    public List<Map<String, Object>> getFragmentationData(Long masterId) {
+        Master masterEntity = masterRepository.findById(masterId)
+                .orElseThrow(() -> new IllegalArgumentException("Master not found with ID: " + masterId));
+        
+        String masterName = masterEntity.getMasterName();
+        System.out.println("Fetching Fragmentation for Master ID: [" + masterId + "] Name: [" + masterName + "]");
+        
+        // 1. Get all DocumentInfo for this master to build a lookup map
+        Map<String, DocumentInfo> docLookup = documentInfoRepository.findAllByMasterId(masterId)
+                .stream()
+                .collect(Collectors.toMap(d -> d.getId().toString(), d -> d));
+
+        // 2. Query Qdrant for points matching this master using direct REST call for vectors
+        try {
+            org.springframework.web.client.RestTemplate restTemplate = new org.springframework.web.client.RestTemplate();
+            String scrollUrl = qdrantUrl + "/collections/" + qdrantCollectionName + "/points/scroll";
+            
+            Map<String, Object> filter = Map.of(
+                "must", List.of(
+                    Map.of("key", "master_name", "match", Map.of("value", masterName))
+                )
+            );
+            
+            Map<String, Object> request = Map.of(
+                "filter", filter,
+                "limit", 100,
+                "with_payload", true,
+                "with_vector", true
+            );
+
+            Map<String, Object> response = restTemplate.postForObject(scrollUrl, request, Map.class);
+            List<Map<String, Object>> points = (List<Map<String, Object>>) ((Map<String, Object>) response.get("result")).get("points");
+
+            return points.stream().map(p -> {
+                Map<String, Object> payload = (Map<String, Object>) p.get("payload");
+                String docId = (String) payload.get("doc_id");
+                DocumentInfo doc = docLookup.get(docId);
+                String text = (String) payload.get("text");
+                List<Double> vector = (List<Double>) p.get("vector");
+
+                Map<String, Object> frag = new HashMap<>();
+                frag.put("id", p.get("id")); // Include the Qdrant point ID
+                frag.put("fileName", doc != null ? doc.getFileName() : "Direct Text");
+                frag.put("uploadedDate", doc != null ? doc.getCreatedAt() : "N/A");
+                frag.put("text", text);
+                frag.put("chunkSize", text != null ? text.length() : 0);
+                frag.put("dimension", vector != null ? vector.size() : 0);
+                frag.put("docType", payload.get("file_type"));
+                frag.put("embeddings", vector);
+                return frag;
+            }).collect(Collectors.toList());
+
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    public void deleteFragments(List<String> pointIds) {
+        try {
+            org.springframework.web.client.RestTemplate restTemplate = new org.springframework.web.client.RestTemplate();
+            String deleteUrl = qdrantUrl + "/collections/" + qdrantCollectionName + "/points/delete";
+            
+            Map<String, Object> request = Map.of(
+                "points", pointIds
+            );
+
+            restTemplate.postForObject(deleteUrl, request, Map.class);
+            System.out.println("Deleted [" + pointIds.size() + "] fragments from Qdrant.");
+        } catch (Exception e) {
+            e.printStackTrace();
+            throw new RuntimeException("Failed to delete fragments from Qdrant: " + e.getMessage());
+        }
     }
 
     public TokenStream chat(String message, String masterName) {
@@ -185,9 +361,11 @@ public class ChatService {
         String sanitizedMasterName = masterName.replaceAll("[^a-zA-Z0-9-_]", "_").toLowerCase();
         String timestamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(java.time.LocalDateTime.now());
         
-        String baseName = fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf(".")) : fileName;
+        String rawBaseName = fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf(".")) : fileName;
+        // Sanitize the filename: replace spaces and special characters with underscores
+        String sanitizedBaseName = rawBaseName.replaceAll("[^a-zA-Z0-9-_]", "_");
         String extension = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf(".")) : "";
-        String s3Key = sanitizedMasterName + "/" + baseName + "-" + timestamp + extension;
+        String s3Key = sanitizedMasterName + "/" + sanitizedBaseName + "-" + timestamp + extension;
         
         System.out.println("Uploading to MinIO: " + s3Key);
         s3Client.putObject(PutObjectRequest.builder()
@@ -203,6 +381,7 @@ public class ChatService {
                 .fileName(fileName)
                 .docType(getFileType(fileName))
                 .uploadedUrl(uploadedUrl)
+                .s3Key(s3Key)
                 .build();
         documentInfoRepository.save(docInfo);
 
@@ -210,7 +389,7 @@ public class ChatService {
         String suffix = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf(".")) : ".tmp";
         if (suffix.length() < 3) suffix = ".tmp"; // Ensure valid suffix for createTempFile
         
-        Path tempFile = Files.createTempFile("kt-doc-", suffix);
+        Path tempFile = Files.createTempFile(tempFilePrefix, suffix);
         
         try {
             Files.write(tempFile, fileBytes);
@@ -238,14 +417,14 @@ public class ChatService {
         Document document = Document.from(text);
         document.metadata().add("master_name", masterName);
         document.metadata().add("file_type", "raw_text");
-        validateAndIngest(document, masterName, "raw_text.txt");
+        validateAndIngest(document, masterName, rawTextFilename);
     }
 
     private void validateAndIngest(Document document, String masterName, String fileName) {
         long wordCount = document.text().trim().isEmpty() ? 0 : document.text().split("\\s+").length;
         
-        if (wordCount > 50000) {
-            throw new IllegalArgumentException("Content too large! Max 50,000 words.");
+        if (wordCount > textAreaWordLimit) {
+            throw new IllegalArgumentException("Content too large! Max " + String.format("%,d", textAreaWordLimit) + " words.");
         }
 
         // Use new dynamic Chunking Utility
@@ -258,7 +437,7 @@ public class ChatService {
                 .build();
 
         ingestor.ingest(document);
-        addMaster(masterName, "System");
+        addMaster(masterName, defaultSystemUser, null);
     }
 
     private String getFileType(String fileName) {
