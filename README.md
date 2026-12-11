@@ -1,4 +1,4 @@
-# AI Knowledge Transfer (KT) Assistant
+# 🤖 RAG AI KT Assistant - v0.2.0 (Production Scaling)
 
 ## Project Overview
 The **AI Knowledge Transfer (KT) Assistant** is a professional-grade, Retrieval-Augmented Generation (RAG) based ecosystem designed to streamline knowledge sharing within software development teams. By leveraging advanced Large Language Models (LLMs) and Vector Databases, the system allows users to "train" custom AI Masters on project-specific documentation (PDFs, Word docs, text) and interact with them via an intuitive chat interface.
