@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🤖 AI KT Assistant — v0.2.0 (Production Scaling)
+# 🤖 AI KT Assistant — v0.3.0 (Production Scaling)
 
 ### Your project's knowledge, one question away.
 
